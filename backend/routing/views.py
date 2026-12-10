@@ -6,7 +6,7 @@ import requests
 from django.conf import settings
 from django.core.cache import cache
 from django.http import JsonResponse
-from django.views.decorators.http import require_GET, require_POST
+from django.views.decorators.http import require_GET, require_POST, require_safe
 
 from .risk import classify_weather, recommend, summarize_route
 
@@ -229,7 +229,7 @@ def serialize_route(route, index):
     }
 
 
-@require_GET
+@require_safe
 def health(_request):
     return JsonResponse({"status": "ok", "mode": "live", "routingSource": "OpenRouteService driving-hgv" if settings.ORS_API_KEY else "Valhalla truck routing"})
 
