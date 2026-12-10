@@ -1,0 +1,11 @@
+{
+  "name": "weather-aware-truck-routing",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": { "dev": "vite --host 0.0.0.0", "build": "vite build", "preview": "vite preview --host 0.0.0.0" },
+  "dependencies": { "@vitejs/plugin-react": "latest", "vite": "latest", "typescript": "latest", "react": "^19.1.0", "react-dom": "^19.1.0", "react-leaflet": "^5.0.0", "leaflet": "^1.9.4", "lucide-react": "^0.468.0" },
+  "devDependencies": {}
+}
+
