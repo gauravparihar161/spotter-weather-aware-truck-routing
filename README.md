@@ -1,72 +1,121 @@
-# Weather-aware truck routing
+# Spotter: Weather-Aware Truck Routing
 
-A full-stack assessment project that compares three candidate truck routes using checkpoint weather, load-aware risk rules, and a safety-first recommendation. The frontend is React + Vite + Leaflet; the backend is Django. It is designed to run in **demo mode immediately**, then switch to live routing and weather services with a server-side OpenRouteService key.
+Spotter helps a truck driver compare road routes using checkpoint weather, load-aware risk rules, travel time, and a safety-first recommendation. It is a full-stack assessment project built with React, Django, Leaflet, and third-party routing and forecast APIs.
 
-## Start locally (Windows PowerShell)
+## Features
 
-1. Open two terminals in this folder.
-2. Backend terminal:
+- Enter an origin, destination, departure time, and truck load.
+- Request truck-accessible road routes from Valhalla, or use OpenRouteService `driving-hgv` when an API key is configured.
+- Compare route distance, provider ETA, weather risk, and safety ranking.
+- Sample checkpoints at 10, 25, or 50 road-mile intervals, including the destination.
+- Show forecast wind, rain, and snow at estimated checkpoint arrival times.
+- Explore a 0-48 hour weather heatmap along the selected corridor.
+- Apply the assessment's load-aware wind rules and explain scoring assumptions in the UI.
 
-   ```powershell
-   cd backend
-   python -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   pip install -r requirements.txt
-   $env:DEMO_MODE="true"
-   python manage.py runserver
-   ```
+The routing provider may return fewer than three alternatives for some trips. Spotter displays only routes it actually receives and tells the user when fewer than three are available.
 
-3. Frontend terminal:
+## Technology
 
-   ```powershell
-   cd frontend
-   npm install
-   npm run dev
-   ```
+- Frontend: React 19, Vite, Leaflet, React-Leaflet
+- Backend: Python 3.12, Django 5.2, Gunicorn
+- Routing: Valhalla truck profile by default; optional OpenRouteService `driving-hgv`
+- Geocoding and weather: Open-Meteo
+- Map tiles: OpenStreetMap
+- Deployment: Docker Compose, Nginx reverse proxy
 
-4. Open [http://localhost:5173](http://localhost:5173). The demo uses real geocoding, synthetic illustrative route alternatives, and a clearly labeled simulated forecast. Do not present demo weather or routes as operational guidance.
+## Run locally
 
-## Run the hosted stack locally with Docker
+Prerequisites: Python 3.12, Node.js 22 or newer, and internet access.
 
-Copy `.env.example` to `.env`, then run:
+### Backend
+
+In PowerShell, from the project root:
+
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python manage.py runserver
+```
+
+### Frontend
+
+Open another PowerShell terminal in the project root:
+
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+Open [http://localhost:5173](http://localhost:5173). In development, Vite proxies `/api` requests to Django at `http://127.0.0.1:8000`.
+
+## Configure providers
+
+Valhalla and Open-Meteo are used by default. No API key is required for the default configuration, though the public services have their own availability and usage limits.
+
+To use OpenRouteService instead:
+
+1. Copy `.env.example` to `.env` in the project root.
+2. Set `ORS_API_KEY` to your server-side key.
+3. Keep the key out of the frontend and never commit `.env`.
+
+The backend reads `ORS_API_KEY`, `VALHALLA_ROUTE_URL`, `DJANGO_SECRET_KEY`, `DEBUG`, `ALLOWED_HOSTS`, and `CORS_ALLOWED_ORIGINS` from its environment.
+
+## API
+
+- `GET /api/health` reports backend status and routing provider.
+- `GET /api/geocode?q=Chicago%2C%20IL` geocodes a place name.
+- `POST /api/analyze` analyzes a trip. Its JSON body accepts `origin`, `destination`, timezone-aware `departure`, `loadLb`, and `spacingMiles`.
+
+Input constraints: load must be 1-100,000 lb; checkpoint spacing must be 10, 25, or 50 miles; departure must be from the current time through the next 14 days.
+
+## Assessment rules and assumptions
+
+- The highest checkpoint classification across wind, rain, and snow becomes the overall checkpoint risk.
+- Wind thresholds are Low below 25 mph, Moderate at 25-34, High at 35-44, Severe at 45-54, and No Travel at 55 mph or above.
+- Load overrides: at 45-54 mph, loads above 30,000 lb become No Travel; at 35-44 mph, loads above 40,000 lb become Severe.
+- Rain and snow use the assignment thresholds. Where adjacent bands share an endpoint, Spotter assigns that endpoint to the lower band.
+- Route summaries aggregate risk miles and calculate average risk using Low=0 through No Travel=4, weighted by checkpoint distance.
+- Routes with No Travel miles are excluded from recommendation when a route without No Travel miles exists. Remaining routes are ranked by Severe miles, High miles, average risk, then provider travel time.
+- Checkpoint ETAs are proportional estimates based on the routing provider's total duration and distance.
+- The forecast slider is relative to departure and covers hours 0-48.
+
+Provider ETAs are map-based estimates, not guaranteed travel times or bus schedules. They may not account for local stops, live traffic, closures, or all road delays. Forecasts can differ from observed conditions.
+
+## Run with Docker Compose
+
+Install Docker Desktop, then copy `.env.example` to `.env`. Replace `DJANGO_SECRET_KEY` with a unique secret before starting. For a hosted domain, set `ALLOWED_HOSTS` and `CORS_ALLOWED_ORIGINS` to the deployment's host and origin. Then run:
 
 ```powershell
 docker compose up --build
 ```
 
-Open [http://localhost:8080](http://localhost:8080). For live data, set `ORS_API_KEY` in `.env` and set `DEMO_MODE=false`. Keep credentials on the backend and out of the frontend bundle and GitHub. OpenRouteService account access and limits apply. Open-Meteo is used for geocoding and forecast weather.
+Open [http://localhost:8080](http://localhost:8080). Nginx serves the production frontend and proxies `/api/` to Django. Compose waits for the backend health check before starting the frontend.
 
-## Providers and endpoints
+For a hosted deployment, provide `DJANGO_SECRET_KEY`, `DEBUG=false`, `ALLOWED_HOSTS`, and `CORS_ALLOWED_ORIGINS` using the hosting platform's environment/secret settings. Add `ORS_API_KEY` only if using OpenRouteService. Do not commit `.env` or provider credentials.
 
-- `GET /api/health` reports the configured mode.
-- `GET /api/geocode?q=Chicago%2C%20IL` searches a place.
-- `POST /api/analyze` accepts `{ origin, destination, departure, loadLb, spacingMiles }` and returns three route geometries, checkpoint ETA/weather/risk details, route summaries, ranking, and assumptions.
-- Open-Meteo geocoding resolves place names. Open-Meteo Forecast supplies hourly wind speed, rain, and snowfall. Forecast responses are batched by coordinates and cached briefly in process memory.
-- OpenRouteService `driving-hgv` supplies candidate routes and alternatives when `ORS_API_KEY` is configured.
-- OpenStreetMap tiles provide the base map; Leaflet renders the routes, checkpoint markers, and forecast risk colors.
+## Verification
 
-## Assessment logic
+```powershell
+# Backend configuration check
+cd backend
+python manage.py check
 
-- Sample the selected interval of 10, 25, or 50 road miles, including the destination.
-- Estimate each ETA proportionally from the routing provider's route distance and total duration. This limitation is included in the API response and UI assumptions.
-- Convert Open-Meteo wind to mph, rain to inches/hour, and snow from cm/hour to inches/hour before classification.
-- Classify wind, rain, and snow with the brief's threshold boundaries. The most severe condition at a checkpoint wins; any load override applies to wind before the overall risk is selected.
-- Aggregate category miles by the distance represented by each checkpoint. Calculate average risk from Low=0 through No Travel=4.
-- Treat routes with No Travel miles as ineligible for recommendation when any route is safe. Among eligible routes, rank by Severe miles, High miles, average risk, then travel time. If all routes contain No Travel miles, show no safe recommendation.
-- The heatmap slider is relative to departure, from hour 0 through hour 48. The checkpoint table and route ranking use each checkpoint's estimated arrival time.
+# Frontend production build
+cd ..\frontend
+npm ci
+npm run build
+```
 
-The assignment does not specify how to combine multiple weather hazards, the average-risk scale, or how No Travel should rank. These implementation choices are returned in the response and shown under **How it works** so they can be explained during the walkthrough.
+## Suggested assessment walkthrough (5-10 minutes)
 
-## Suggested walkthrough (5–10 minutes)
+1. Describe the origin, destination, departure, load, and checkpoint interval controls.
+2. Run a corridor that returns three routes and compare distance, ETA, and weather risk.
+3. Explain that the provider may return fewer than three alternatives on other corridors.
+4. Select a checkpoint and show its estimated arrival time and wind/rain/snow values.
+5. Move the heatmap slider and explain its 0-48 hour departure-relative forecast.
+6. Change load or checkpoint interval and explain the safety ranking and documented assumptions.
 
-1. Explain the inputs, route sampling interval, and provider architecture.
-2. Run a trip and show the three alternatives, distance/time, and recommendation.
-3. Open a checkpoint popup and compare its ETA with wind/rain/snow risk.
-4. Change the forecast slider and describe the map's departure-relative heatmap.
-5. Change load or checkpoint spacing and run again to demonstrate load-aware rules and sampling.
-6. Open **How it works** to explain the aggregation, safety gate, ETA estimate, unit conversions, and demo/live distinction.
-
-## Deploy
-
-The included Docker Compose stack serves the static React app through Nginx and proxies `/api/` to Django. A hosted deployment should build these two images, expose the frontend service, supply `ORS_API_KEY`, `DJANGO_SECRET_KEY`, `ALLOWED_HOSTS` and `CORS_ALLOWED_ORIGINS` through the hosting platform's secret/configuration settings, and set `DEMO_MODE=false` for real routing. Do not commit `.env` or provider secrets.
-
+A Minneapolis, MN to Chicago, IL trip returned three routes in the tested assessment demo. Provider results can change; verify the route count and forecast before recording a walkthrough.

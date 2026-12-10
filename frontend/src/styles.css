@@ -7,3 +7,5 @@
 @media(max-width:430px){body{min-width:360px}.two-fields{gap:7px}.standard-input input[type=datetime-local]{font-size:9px}.map-panel{min-height:520px}.map-wrap{min-height:300px}.map-zoom-label{max-width:94%;gap:3px}.map-zoom-label>span:not(:first-child){margin-left:2px}.forecast-foot{font-size:7px}.forecast-foot button{font-size:7px}}
 .route-average{padding:6px 0 0 14px;color:#93a09c;font-size:8px}.route-average span{padding:0 3px;color:#c0cbc7}
 .demo-banner{display:flex;align-items:center;gap:7px;margin:-2px 0 10px;padding:7px 9px;border:1px solid #eee1c6;border-radius:6px;background:#fffaf0;color:#8b744b;font-size:9px;line-height:1.4}.demo-banner svg{flex:none;color:#af8c45}.demo-banner strong{color:#866d3b;font-weight:700}
+
+.route-provider-note{display:flex;align-items:center;gap:6px;padding:8px 9px;margin:8px 0;border:1px solid #efdfbb;border-radius:6px;background:#fffaf0;color:#83672b;font-size:9px;line-height:1.4}.route-provider-note svg{flex:none}

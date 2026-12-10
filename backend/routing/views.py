@@ -70,47 +70,53 @@ def slice_route(coords, cumulative, start_mile, end_mile):
     return section
 
 
-def demo_routes(origin, destination):
-    # Clearly labeled synthetic alternatives let the reviewer explore the UX without API keys.
-    a = [origin["lon"], origin["lat"]]
-    b = [destination["lon"], destination["lat"]]
-    dx, dy = b[0] - a[0], b[1] - a[1]
-    bend_x, bend_y = -dy, dx
-    bend_len = math.hypot(bend_x, bend_y) or 1
-    bend_x, bend_y = bend_x / bend_len, bend_y / bend_len
-    factors = [0.0, 0.10, -0.10]
-    results = []
-    for index, factor in enumerate(factors):
-        mid = [(a[0] + b[0]) / 2 + bend_x * factor * min(abs(dx), 15), (a[1] + b[1]) / 2 + bend_y * factor * min(abs(dy), 10)]
-        coords = [interpolate(a, mid, t / 12) for t in range(13)] + [interpolate(mid, b, t / 12) for t in range(1, 13)]
-        miles = route_distance(coords)
-        speed = [57, 54, 51][index]
-        duration = miles / speed * 3600
-        results.append({"id": f"demo-{index + 1}", "name": ["Direct corridor", "Northern alternative", "Southern alternative"][index], "coordinates": coords, "distanceMiles": miles, "durationSeconds": duration, "demo": True})
-    return results
-
-
 def live_routes(origin, destination):
-    if not settings.ORS_API_KEY:
-        raise ValueError("Set ORS_API_KEY to enable live routing, or keep DEMO_MODE=true to preview with clearly marked sample routes.")
-    url = "https://api.openrouteservice.org/v2/directions/driving-hgv/geojson"
+    if settings.ORS_API_KEY:
+        url = "https://api.openrouteservice.org/v2/directions/driving-hgv/geojson"
+        payload = {
+            "coordinates": [[origin["lon"], origin["lat"]], [destination["lon"], destination["lat"]]],
+            "alternative_routes": {"target_count": 3, "share_factor": 0.6, "weight_factor": 1.4},
+            "instructions": False,
+        }
+        response = SESSION.post(url, json=payload, headers={"Authorization": settings.ORS_API_KEY, "User-Agent": USER_AGENT}, timeout=settings.WEATHER_REQUEST_TIMEOUT)
+        response.raise_for_status()
+        features = response.json().get("features") or []
+        routes = []
+        for idx, feature in enumerate(features[:3]):
+            summary = feature["properties"]["summary"]
+            routes.append({
+                "id": f"route-{idx + 1}", "name": "Primary truck route" if idx == 0 else f"Alternative {idx}",
+                "coordinates": feature["geometry"]["coordinates"], "distanceMiles": summary["distance"] / 1609.344,
+                "durationSeconds": summary["duration"], "routingSource": "OpenRouteService driving-hgv",
+            })
+        return routes
+
     payload = {
-        "coordinates": [[origin["lon"], origin["lat"]], [destination["lon"], destination["lat"]]],
-        "alternative_routes": {"target_count": 3, "share_factor": 0.6, "weight_factor": 1.4},
-        "instructions": False,
+        "locations": [
+            {"lat": origin["lat"], "lon": origin["lon"], "type": "break"},
+            {"lat": destination["lat"], "lon": destination["lon"], "type": "break"},
+        ],
+        # Ask for an extra alternative, then display at most the three assessment routes.
+        "costing": "truck", "alternates": 3, "units": "miles",
+        "format": "osrm", "shape_format": "geojson", "id": "weather-aware-truck-route",
     }
-    response = SESSION.post(url, json=payload, headers={"Authorization": settings.ORS_API_KEY, "User-Agent": USER_AGENT}, timeout=settings.WEATHER_REQUEST_TIMEOUT)
-    if response.status_code >= 400:
-        raise ValueError(f"Routing provider returned {response.status_code}. Check your OpenRouteService key and truck profile access.")
-    features = response.json().get("features") or []
-    if len(features) < 3:
-        raise ValueError(f"The routing provider returned {len(features)} alternative(s) for this trip; it could not find three routes. Try different endpoints.")
-    output = []
-    for idx, feature in enumerate(features[:3]):
-        summary = feature["properties"]["summary"]
-        coords = feature["geometry"]["coordinates"]
-        output.append({"id": f"route-{idx + 1}", "name": ["Route A", "Route B", "Route C"][idx], "coordinates": coords, "distanceMiles": summary["distance"] / 1609.344, "durationSeconds": summary["duration"], "demo": False})
-    return output
+    response = SESSION.post(settings.VALHALLA_ROUTE_URL, json=payload, headers={"User-Agent": USER_AGENT}, timeout=settings.WEATHER_REQUEST_TIMEOUT)
+    response.raise_for_status()
+    body = response.json()
+    routes = []
+    for idx, route in enumerate(body.get("routes") or []):
+        geometry = route.get("geometry") or {}
+        coords = geometry.get("coordinates") or []
+        if geometry.get("type") != "LineString" or len(coords) < 2:
+            continue
+        routes.append({
+            "id": f"route-{idx + 1}", "name": "Primary truck route" if idx == 0 else f"Alternative {idx}",
+            "coordinates": coords, "distanceMiles": route_distance(coords),
+            "durationSeconds": route["duration"], "routingSource": "Valhalla truck routing",
+        })
+    if not routes:
+        raise ValueError("The road-routing provider found no truck route between these locations. Check the place names or try a nearby road-accessible point.")
+    return routes[:3]
 
 
 def sample_points(route, spacing, departure, load_lb):
@@ -190,24 +196,15 @@ def nearest_weather(records, timestamp):
     return min(records, key=lambda item: abs(item["time"] - timestamp))
 
 
-def demo_weather(lat, lon, timestamp):
-    # Deterministic demonstration forecast; never presented as live data.
-    seed = abs(math.sin(lat * 1.7 + lon * 0.31 + timestamp / 7200))
-    wind = 9 + seed * 48
-    rain = max(0, (seed - 0.56) * 0.32)
-    snow = max(0, (seed - 0.89) * 2.6)
-    return {"time": timestamp, "wind": wind, "rain": rain, "snow": snow}
-
-
-def attach_weather(routes, departure, load_lb, demo):
+def attach_weather(routes, departure, load_lb):
     all_points = [point for route in routes for point in route["checkpoints"]]
-    forecasts = {} if demo else weather_batch(all_points, departure)
+    forecasts = weather_batch(all_points, departure)
     for route in routes:
         for point in route["checkpoints"]:
             key = (round(point["lat"], 4), round(point["lon"], 4))
             forecast_records = forecasts.get(key, [])
             eta_stamp = int(datetime.fromisoformat(point["arrivalTime"].replace("Z", "+00:00")).timestamp())
-            weather = (demo_weather(point["lat"], point["lon"], eta_stamp) if demo else nearest_weather(forecast_records, eta_stamp))
+            weather = nearest_weather(forecast_records, eta_stamp)
             point["weather"] = {"windMph": round(weather["wind"], 1), "rainInHr": round(weather["rain"], 3), "snowInHr": round(weather["snow"], 2), "forecastTime": datetime.fromtimestamp(weather["time"], timezone.utc).isoformat().replace("+00:00", "Z")}
             point["risk"] = hourly_risk(weather["wind"], weather["rain"], weather["snow"], load_lb)
             # The map slider shows the forecast at the selected hour after departure.
@@ -215,7 +212,7 @@ def attach_weather(routes, departure, load_lb, demo):
             start_stamp = int(departure.timestamp())
             for offset in range(49):
                 stamp = start_stamp + offset * 3600
-                frame_weather = demo_weather(point["lat"], point["lon"], stamp) if demo else nearest_weather(forecast_records, stamp)
+                frame_weather = nearest_weather(forecast_records, stamp)
                 risk = hourly_risk(frame_weather["wind"], frame_weather["rain"], frame_weather["snow"], load_lb)
                 slider.append({"hour": offset, "level": risk["level"], "score": risk["score"], "windMph": round(frame_weather["wind"], 1), "rainInHr": round(frame_weather["rain"], 3), "snowInHr": round(frame_weather["snow"], 2)})
             point["forecastSeries"] = slider
@@ -225,7 +222,7 @@ def serialize_route(route, index):
     return {
         "id": route["id"], "name": route["name"], "coordinates": route["coordinates"],
         "distanceMiles": round(route["distanceMiles"], 1), "durationSeconds": round(route["durationSeconds"]),
-        "durationHours": round(route["durationSeconds"] / 3600, 1), "demo": route.get("demo", False),
+        "durationHours": round(route["durationSeconds"] / 3600, 1), "routingSource": route["routingSource"],
         "etaEstimateMethod": "Distance-proportional estimate from the routing provider's total duration.",
         "checkpoints": route["checkpoints"], "summary": route["summary"], "rank": index + 1,
         "recommended": route["recommended"], "recommendationReason": route.get("recommendationReason", ""),
@@ -234,7 +231,7 @@ def serialize_route(route, index):
 
 @require_GET
 def health(_request):
-    return JsonResponse({"status": "ok", "mode": "live" if settings.ORS_API_KEY else "demo", "routingConfigured": bool(settings.ORS_API_KEY)})
+    return JsonResponse({"status": "ok", "mode": "live", "routingSource": "OpenRouteService driving-hgv" if settings.ORS_API_KEY else "Valhalla truck routing"})
 
 
 @require_GET
@@ -270,21 +267,21 @@ def analyze_trip(request):
             return fail("Choose a departure from now through the next 14 days so the full 48-hour slider fits within the forecast window.")
         origin = geocode_location(origin_text)
         destination = geocode_location(destination_text)
-        use_demo = settings.DEMO_MODE and not settings.ORS_API_KEY
-        routes = demo_routes(origin, destination) if use_demo else live_routes(origin, destination)
-        if len(routes) < 3:
-            return fail("Three route alternatives could not be generated. Please adjust the endpoints.", 422)
+        routes = live_routes(origin, destination)
+        if not routes:
+            return fail("No road routes could be generated for these places.", 422)
         for route in routes:
             route["checkpoints"] = sample_points(route, spacing, departure, load_lb)
-        attach_weather(routes, departure, load_lb, use_demo)
+        attach_weather(routes, departure, load_lb)
         for route in routes:
             route["summary"] = summarize_route(route["checkpoints"])
         ranked, winner = recommend(routes)
         return JsonResponse({
             "origin": origin, "destination": destination, "departure": departure.isoformat().replace("+00:00", "Z"),
-            "loadLb": load_lb, "spacingMiles": spacing, "demo": use_demo,
-            "weatherSource": "Simulated demo forecast" if use_demo else "Open-Meteo forecast",
-            "routingSource": "Synthetic demo alternatives" if use_demo else "OpenRouteService driving-hgv",
+            "loadLb": load_lb, "spacingMiles": spacing,
+            "weatherSource": "Open-Meteo forecast",
+            "routingSource": routes[0]["routingSource"],
+            "routeCount": len(routes),
             "recommendation": winner["id"] if winner else None,
             "recommendationMessage": "No route is free from No Travel conditions. Do not travel until a safe route or updated forecast is available." if not winner else "Recommended using the assessment's safety-first route ranking.",
             "routes": [serialize_route(route, index) for index, route in enumerate(ranked)],
@@ -293,12 +290,12 @@ def analyze_trip(request):
                 "Rain/snow shared band endpoints are assigned to the lower category. Average-risk scoring is Low=0, Moderate=1, High=2, Severe=3, No Travel=4, weighted by represented miles.",
                 "Checkpoint ETAs are estimated in proportion to route distance because the routing response provides a total trip duration.",
                 "No Travel miles are treated as a safety gate; among routes without them, the assessment ranking is applied: Severe miles, High miles, average risk, then travel time.",
+            "Only road routes returned by the routing provider are shown. Some locations have fewer than three truck-accessible alternatives.",
+            "The provider's truck ETA is map-based; it is not a bus timetable and does not include every local stop, road delay, or current closure.",
                 "The heatmap slider is hours after the selected departure time. Snowfall from Open-Meteo is converted from cm/hour to inches/hour.",
             ],
         })
     except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
         return fail(str(exc) or "Please check the trip inputs.")
     except requests.RequestException as exc:
-        if settings.DEMO_MODE:
-            return fail("A weather or geocoding provider could not be reached. Try again, or use a hosted deployment with provider access.", 502)
         return fail("A routing or weather provider could not be reached. Check the provider status and try again.", 502)
