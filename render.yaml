@@ -23,7 +23,7 @@ services:
         fromService:
           name: spotter-frontend
           type: web
-          property: url
+          envVarKey: RENDER_EXTERNAL_URL
 
   - type: web
     name: spotter-frontend
@@ -37,4 +37,4 @@ services:
         fromService:
           name: spotter-api
           type: web
-          property: url
+          envVarKey: RENDER_EXTERNAL_URL
