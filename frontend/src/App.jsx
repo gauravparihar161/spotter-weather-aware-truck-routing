@@ -23,6 +23,112 @@ function formatDuration(seconds) {
 }
 function levelClass(value) { return `risk-${value.toLowerCase().replace(' ', '-')}` }
 
+const RISK_LEVELS = ['Low', 'Moderate', 'High', 'Severe', 'No Travel']
+const RISK_SCORE = { Low: 0, Moderate: 1, High: 2, Severe: 3, 'No Travel': 4 }
+
+async function providerJson(url) {
+  const response = await fetch(url)
+  if (response.status === 429) throw new Error('The weather service is rate-limited right now. Please try again shortly.')
+  if (!response.ok) throw new Error(`Weather service returned HTTP ${response.status}. Please try again shortly.`)
+  return response.json()
+}
+
+async function geocodeLocation(query) {
+  const url = new URL('https://geocoding-api.open-meteo.com/v1/search')
+  url.search = new URLSearchParams({ name: query, count: '1', language: 'en', format: 'json' })
+  const result = await providerJson(url)
+  const place = result.results?.[0]
+  if (!place) throw new Error(`Could not find “${query}”. Try a city, state, or postal code.`)
+  return { name: [place.name, place.admin1, place.country].filter(Boolean).join(', '), lat: place.latitude, lon: place.longitude }
+}
+
+function checkpointKey(point) { return `${Number(point.lat).toFixed(4)}:${Number(point.lon).toFixed(4)}` }
+
+async function fetchCheckpointWeather(routes, departure) {
+  const unique = new Map()
+  for (const route of routes) for (const point of route.checkpoints) {
+    const key = checkpointKey(point)
+    if (!unique.has(key)) unique.set(key, { lat: Number(point.lat), lon: Number(point.lon) })
+  }
+  const locations = [...unique.entries()]
+  const dayStart = new Date()
+  dayStart.setUTCHours(0, 0, 0, 0)
+  const forecastEnd = Math.max(new Date(departure).getTime() + 48 * 3600000, ...routes.flatMap(route => route.checkpoints.map(point => new Date(point.arrivalTime).getTime())))
+  const forecastDays = Math.max(1, Math.min(16, Math.ceil((forecastEnd - dayStart.getTime()) / 86400000) + 1))
+  const forecasts = new Map()
+  for (let start = 0; start < locations.length; start += 20) {
+    const batch = locations.slice(start, start + 20)
+    const url = new URL('https://api.open-meteo.com/v1/forecast')
+    url.search = new URLSearchParams({
+      latitude: batch.map(([, point]) => point.lat.toFixed(4)).join(','),
+      longitude: batch.map(([, point]) => point.lon.toFixed(4)).join(','),
+      hourly: 'wind_speed_10m,rain,snowfall', wind_speed_unit: 'mph', precipitation_unit: 'inch',
+      timezone: 'UTC', forecast_days: String(forecastDays), timeformat: 'unixtime',
+    })
+    const result = await providerJson(url)
+    const payloads = Array.isArray(result) ? result : [result]
+    if (payloads.length !== batch.length) throw new Error('Weather service returned an incomplete checkpoint forecast. Please try again.')
+    payloads.forEach((payload, index) => {
+      const hourly = payload.hourly || {}
+      const records = (hourly.time || []).map((time, i) => ({
+        time: Number(time),
+        wind: Number(hourly.wind_speed_10m?.[i] || 0),
+        rain: Number(hourly.rain?.[i] || 0),
+        snow: Number(hourly.snowfall?.[i] || 0) / 2.54,
+      }))
+      forecasts.set(batch[index][0], records)
+    })
+  }
+  return forecasts
+}
+
+function classifyWeather(windMph, rainInHr, snowInHr, loadLb) {
+  let wind = windMph < 25 ? 'Low' : windMph < 35 ? 'Moderate' : windMph < 45 ? 'High' : windMph < 55 ? 'Severe' : 'No Travel'
+  const rain = rainInHr < 0.1 ? 'Low' : rainInHr <= 0.25 ? 'Moderate' : rainInHr <= 0.5 ? 'High' : rainInHr <= 1 ? 'Severe' : 'No Travel'
+  const snow = snowInHr < 0.5 ? 'Low' : snowInHr <= 1 ? 'Moderate' : snowInHr <= 2 ? 'High' : snowInHr <= 3 ? 'Severe' : 'No Travel'
+  const loadRules = []
+  if (windMph >= 55) { wind = 'No Travel'; loadRules.push('Wind is at least 55 mph') }
+  else if (windMph >= 45 && loadLb > 30000) { wind = 'No Travel'; loadRules.push('45–54 mph wind with load above 30,000 lb') }
+  else if (windMph >= 35 && loadLb > 40000) { wind = 'Severe'; loadRules.push('35–44 mph wind with load above 40,000 lb') }
+  const components = { wind, rain, snow }
+  const level = Object.values(components).reduce((worst, candidate) => RISK_SCORE[candidate] > RISK_SCORE[worst] ? candidate : worst, 'Low')
+  return { level, score: RISK_SCORE[level], components, causes: Object.entries(components).filter(([, value]) => value === level).map(([name]) => name), loadRules }
+}
+
+function attachWeatherAndRank(data, forecasts) {
+  const routes = data.routes.map(route => {
+    const checkpoints = route.checkpoints.map(point => {
+      const records = forecasts.get(checkpointKey(point)) || []
+      const nearest = stamp => records.reduce((best, record) => Math.abs(record.time - stamp) < Math.abs(best.time - stamp) ? record : best, records[0])
+      const arrivalStamp = new Date(point.arrivalTime).getTime() / 1000
+      const weatherAt = nearest(arrivalStamp)
+      const weather = { windMph: Number(weatherAt.wind.toFixed(1)), rainInHr: Number(weatherAt.rain.toFixed(3)), snowInHr: Number(weatherAt.snow.toFixed(2)), forecastTime: new Date(weatherAt.time * 1000).toISOString() }
+      const risk = classifyWeather(weather.windMph, weather.rainInHr, weather.snowInHr, data.loadLb)
+      const forecastSeries = Array.from({ length: 49 }, (_, hour) => {
+        const frame = nearest(new Date(data.departure).getTime() / 1000 + hour * 3600)
+        const frameRisk = classifyWeather(frame.wind, frame.rain, frame.snow, data.loadLb)
+        return { hour, level: frameRisk.level, score: frameRisk.score, windMph: Number(frame.wind.toFixed(1)), rainInHr: Number(frame.rain.toFixed(3)), snowInHr: Number(frame.snow.toFixed(2)) }
+      })
+      return { ...point, weather, risk, forecastSeries }
+    })
+    const riskMiles = Object.fromEntries(RISK_LEVELS.map(level => [level, 0]))
+    let weightedScore = 0, totalMiles = 0
+    for (const point of checkpoints) {
+      const span = Number(point.spanMiles || 0)
+      riskMiles[point.risk.level] += span
+      weightedScore += point.risk.score * span
+      totalMiles += span
+    }
+    const averageRisk = totalMiles ? weightedScore / totalMiles : 0
+    return { ...route, checkpoints, summary: { riskMiles: Object.fromEntries(Object.entries(riskMiles).map(([level, miles]) => [level, Number(miles.toFixed(1))])), averageRisk: Number(averageRisk.toFixed(2)), safeToTravel: riskMiles['No Travel'] === 0 }, recommended: false }
+  })
+  routes.sort((a, b) => a.summary.riskMiles['No Travel'] - b.summary.riskMiles['No Travel'] || a.summary.riskMiles.Severe - b.summary.riskMiles.Severe || a.summary.riskMiles.High - b.summary.riskMiles.High || a.summary.averageRisk - b.summary.averageRisk || a.durationSeconds - b.durationSeconds)
+  routes.forEach((route, index) => { route.rank = index + 1 })
+  const winner = routes.find(route => route.summary.safeToTravel)
+  if (winner) { winner.recommended = true; winner.recommendationReason = 'Best safety-first result among routes without No Travel checkpoints.' }
+  return { ...data, routes, routeCount: routes.length, recommendation: winner?.id || null, recommendationMessage: winner ? "Recommended using the assessment's safety-first route ranking." : 'No route is free from No Travel conditions. Do not travel until a safe route or updated forecast is available.' }
+}
+
 function MapViewport({ routes }) {
   const map = useMap()
   const key = routes.map(route => `${route.id}:${route.coordinates.length}:${route.coordinates[0]?.join(',')}:${route.coordinates.at(-1)?.join(',')}`).join('|')
@@ -104,10 +210,13 @@ function App() {
     try {
       const departure = new Date(form.departure)
       const payload = { ...form, departure: departure.toISOString(), loadLb: Number(form.loadLb), spacingMiles: Number(form.spacingMiles) }
-      const response = await fetch(`${API_BASE}/api/analyze`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+      const [originLocation, destinationLocation] = await Promise.all([geocodeLocation(form.origin), geocodeLocation(form.destination)])
+      const response = await fetch(`${API_BASE}/api/analyze`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...payload, originLocation, destinationLocation }) })
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || 'Could not analyze this trip.')
-      setData(result); setSelectedRoute(result.recommendation || result.routes[0]?.id); setForecastHour(0)
+      const forecasts = await fetchCheckpointWeather(result.routes, result.departure)
+      const analyzed = attachWeatherAndRank({ ...result, loadLb: payload.loadLb }, forecasts)
+      setData(analyzed); setSelectedRoute(analyzed.recommendation || analyzed.routes[0]?.id); setForecastHour(0)
     } catch (err) { setError(err.message || 'The routing service is not available. Check the backend and try again.') }
     finally { setBusy(false) }
   }

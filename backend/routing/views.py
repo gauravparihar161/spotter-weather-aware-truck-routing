@@ -226,8 +226,8 @@ def serialize_route(route, index):
         "distanceMiles": round(route["distanceMiles"], 1), "durationSeconds": round(route["durationSeconds"]),
         "durationHours": round(route["durationSeconds"] / 3600, 1), "routingSource": route["routingSource"],
         "etaEstimateMethod": "Distance-proportional estimate from the routing provider's total duration.",
-        "checkpoints": route["checkpoints"], "summary": route["summary"], "rank": index + 1,
-        "recommended": route["recommended"], "recommendationReason": route.get("recommendationReason", ""),
+        "checkpoints": route["checkpoints"], "rank": index + 1,
+        "recommended": False, "recommendationReason": "",
     }
 
 
@@ -268,30 +268,32 @@ def analyze_trip(request):
         now = datetime.now(timezone.utc)
         if departure < now - timedelta(minutes=5) or departure > now + timedelta(days=14):
             return fail("Choose a departure from now through the next 14 days so the full 48-hour slider fits within the forecast window.")
-        stage = "origin geocoding"
-        origin = geocode_location(origin_text)
-        stage = "destination geocoding"
-        destination = geocode_location(destination_text)
+        def resolved_location(value, text):
+            if isinstance(value, dict):
+                return {"name": text, "lat": float(value["lat"]), "lon": float(value["lon"])}
+            return None
+
+        origin = resolved_location(body.get("originLocation"), origin_text)
+        destination = resolved_location(body.get("destinationLocation"), destination_text)
+        if origin is None:
+            stage = "origin geocoding"
+            origin = geocode_location(origin_text)
+        if destination is None:
+            stage = "destination geocoding"
+            destination = geocode_location(destination_text)
         stage = "truck routing"
         routes = live_routes(origin, destination)
         if not routes:
             return fail("No road routes could be generated for these places.", 422)
         for route in routes:
             route["checkpoints"] = sample_points(route, spacing, departure, load_lb)
-        stage = "checkpoint weather forecast"
-        attach_weather(routes, departure, load_lb)
-        for route in routes:
-            route["summary"] = summarize_route(route["checkpoints"])
-        ranked, winner = recommend(routes)
         return JsonResponse({
             "origin": origin, "destination": destination, "departure": departure.isoformat().replace("+00:00", "Z"),
             "loadLb": load_lb, "spacingMiles": spacing,
             "weatherSource": "Open-Meteo forecast",
             "routingSource": routes[0]["routingSource"],
             "routeCount": len(routes),
-            "recommendation": winner["id"] if winner else None,
-            "recommendationMessage": "No route is free from No Travel conditions. Do not travel until a safe route or updated forecast is available." if not winner else "Recommended using the assessment's safety-first route ranking.",
-            "routes": [serialize_route(route, index) for index, route in enumerate(ranked)],
+            "routes": [serialize_route(route, index) for index, route in enumerate(routes)],
             "assumptions": [
                 "The checkpoint risk is the most severe of wind, rain, and snow after load rules are applied.",
                 "Rain/snow shared band endpoints are assigned to the lower category. Average-risk scoring is Low=0, Moderate=1, High=2, Severe=3, No Travel=4, weighted by represented miles.",
