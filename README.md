@@ -109,13 +109,4 @@ npm ci
 npm run build
 ```
 
-## Suggested assessment walkthrough (5-10 minutes)
-
-1. Describe the origin, destination, departure, load, and checkpoint interval controls.
-2. Run a corridor that returns three routes and compare distance, ETA, and weather risk.
-3. Explain that the provider may return fewer than three alternatives on other corridors.
-4. Select a checkpoint and show its estimated arrival time and wind/rain/snow values.
-5. Move the heatmap slider and explain its 0-48 hour departure-relative forecast.
-6. Change load or checkpoint interval and explain the safety ranking and documented assumptions.
-
 A Minneapolis, MN to Chicago, IL trip returned three routes in the tested assessment demo. Provider results can change; verify the route count and forecast before recording a walkthrough.
