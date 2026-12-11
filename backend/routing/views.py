@@ -1,4 +1,5 @@
 import json
+import logging
 import math
 from datetime import datetime, timedelta, timezone
 
@@ -12,6 +13,7 @@ from .risk import classify_weather, recommend, summarize_route
 
 SESSION = requests.Session()
 USER_AGENT = "SpotterWeatherRoutingAssessment/1.0"
+logger = logging.getLogger(__name__)
 
 
 def fail(message, status=400):
@@ -249,6 +251,7 @@ def geocode(request):
 
 @require_POST
 def analyze_trip(request):
+    stage = "request validation"
     try:
         body = json.loads(request.body or "{}")
         origin_text = str(body.get("origin", "")).strip()
@@ -265,13 +268,17 @@ def analyze_trip(request):
         now = datetime.now(timezone.utc)
         if departure < now - timedelta(minutes=5) or departure > now + timedelta(days=14):
             return fail("Choose a departure from now through the next 14 days so the full 48-hour slider fits within the forecast window.")
+        stage = "origin geocoding"
         origin = geocode_location(origin_text)
+        stage = "destination geocoding"
         destination = geocode_location(destination_text)
+        stage = "truck routing"
         routes = live_routes(origin, destination)
         if not routes:
             return fail("No road routes could be generated for these places.", 422)
         for route in routes:
             route["checkpoints"] = sample_points(route, spacing, departure, load_lb)
+        stage = "checkpoint weather forecast"
         attach_weather(routes, departure, load_lb)
         for route in routes:
             route["summary"] = summarize_route(route["checkpoints"])
@@ -298,4 +305,11 @@ def analyze_trip(request):
     except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
         return fail(str(exc) or "Please check the trip inputs.")
     except requests.RequestException as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        logger.error(
+            "Trip analysis upstream request failed: stage=%s exception=%s status=%s",
+            stage,
+            type(exc).__name__,
+            status or "no HTTP response",
+        )
         return fail("A routing or weather provider could not be reached. Check the provider status and try again.", 502)
